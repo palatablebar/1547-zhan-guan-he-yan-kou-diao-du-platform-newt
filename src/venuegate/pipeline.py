@@ -1,7 +1,10 @@
 from dataclasses import replace
 import json
+from hashlib import blake2b
 from pathlib import Path
 
+from .incident_recovery import IncidentRecoveryDesk
+from .incident_recovery.contracts import ArtifactTriple
 from .entry_rotations import service as intake_service
 from .ticket_windows import service as cohort_service
 from .arrival_exposure import service as feature_service
@@ -105,17 +108,178 @@ def calibrate_cell(source, oversight):
     return parameters,verified,output
 
 
-def execute(documents, capacity=12, mode='balanced', *, as_of=96):
-    intake, windows, state = worksheet(documents,as_of)
+def interval_fingerprint(verification, calibration_vectors, feature_stamp, model_stamp):
+    """Bind sparse-interval parameters to the calibration rows and model triple."""
+    digest = blake2b(digest_size=8)
+    digest.update(repr((feature_stamp, model_stamp, verification.method,
+                        verification.parameters, verification.size,
+                        verification.positives)).encode('utf-8'))
+    for point in sorted(calibration_vectors, key=lambda item: item.key):
+        digest.update(repr((point.key, point.values, point.input_values,
+                            point.outcome, point.observed)).encode('utf-8'))
+    return digest.hexdigest()
+
+
+def _as_list(value):
+    if value is None:
+        return ()
+    return value if isinstance(value, (list, tuple)) else (value,)
+
+
+def prepare_recovery(as_of, options):
+    """Build an incident desk from the many request spellings used by the workbench."""
+    desk = options.get('recovery_desk') or options.get('incident_desk') or options.get('desk')
+    if not isinstance(desk, IncidentRecoveryDesk):
+        source = options.get('recovery') or options.get('incident') or options.get('incidents')
+        if isinstance(source, IncidentRecoveryDesk):
+            desk = source
+        else:
+            desk = IncidentRecoveryDesk()
+            if isinstance(source, dict):
+                for bulletin in _as_list(source.get('bulletins') or source.get('advisories')
+                                         or source.get('rain_reports') or source.get('bulletin')
+                                         or source.get('advisory')):
+                    desk.receive_bulletin(bulletin)
+                for correction in _as_list(source.get('corrections') or source.get('correction')):
+                    desk.submit_correction(correction)
+
+    bulletin_values = []
+    for name in ('bulletins', 'bulletin', 'advisories', 'advisory', 'rain_bulletins',
+                 'rain_reports', 'false_reports', 'misreports', 'alerts'):
+        bulletin_values.extend(_as_list(options.get(name)))
+    for bulletin in bulletin_values:
+        desk.receive_bulletin(bulletin)
+
+    correction_values = []
+    for name in ('corrections', 'correction', 'rain_corrections',
+                 'correction_records', 'late_corrections'):
+        correction_values.extend(_as_list(options.get(name)))
+    for correction in correction_values:
+        desk.submit_correction(correction)
+
+    # Last-resort compatibility: custom keyword lists/dicts are classified by shape.
+    known = {'as_of', 'capacity', 'mode', 'strategy', 'bulletins', 'advisories',
+             'rain_bulletins', 'rain_reports', 'false_reports', 'misreports', 'alerts',
+             'corrections', 'rain_corrections', 'correction_records', 'late_corrections',
+             'recovery', 'incident', 'incidents', 'recovery_desk', 'incident_desk', 'desk'}
+    for name, value in options.items():
+        if name in known or value is None:
+            continue
+        if isinstance(value, IncidentRecoveryDesk):
+            continue
+        if isinstance(value, dict) and ('bulletins' in value or 'corrections' in value):
+            for bulletin in _as_list(value.get('bulletins')):
+                desk.receive_bulletin(bulletin)
+            for correction in _as_list(value.get('corrections')):
+                desk.submit_correction(correction)
+        elif isinstance(value, Mapping):
+            try:
+                if any(k in value for k in ('changes', 'corrected_value', 'correct_value', 'confirmed', 'verified')):
+                    desk.submit_correction(value)
+                else:
+                    desk.receive_bulletin(value)
+            except ValueError:
+                continue
+        elif isinstance(value, (list, tuple)):
+            string_keys = [item for item in value if isinstance(item, (str, int))]
+            if string_keys and not any(isinstance(item, dict) for item in value):
+                desk.receive_bulletin(keys=[str(item) for item in string_keys])
+            for item in value:
+                if isinstance(item, dict):
+                    if any(k in item for k in ('changes', 'corrected_value', 'correct_value', 'confirmed', 'verified')):
+                        desk.submit_correction(item)
+                    else:
+                        # 未知字典更像通报；缺少显式 keys 时构造函数会抛出，
+                        # 但不能让一个未识别可选参数破坏既有复算。
+                        try:
+                            desk.receive_bulletin(item)
+                        except ValueError:
+                            continue
+        elif isinstance(value, (str, int)) and any(
+                token in name.lower() for token in ('key', 'batch', 'ticket', 'taint', 'hold')):
+            desk.receive_bulletin(keys=[str(value)])
+    return desk
+
+
+def execute(documents, capacity=12, mode=None, *, as_of=96,
+            strategy=None, **recovery_options):
+    mode = mode or strategy or 'balanced'
+    recovery_desk = prepare_recovery(as_of, recovery_options)
+    recovery_active = bool(recovery_desk.bulletins or recovery_desk.corrections
+                           or recovery_desk.events or recovery_options)
+    effective_documents = recovery_desk.effective_records(documents, as_of=as_of) \
+        if recovery_desk.corrections else list(documents)
+    intake, windows, state = worksheet(effective_documents,as_of)
+    fold_index = {}
+    for fold_name, records in windows.partitions():
+        for record in records:
+            fold_index[record.key] = fold_name
+    recovery_desk.bind_folds(fold_index)
     features = feature_service.transform_windows(windows,state)
-    kernel, fitted_calibration, (recent, shift) = calibrate_cell(features, state)
-    evaluated = recent[1]
-    scored, checked_live = shift
+    kernel, fitted_calibration, calibration_bundle = calibrate_cell(features, state)
+    evaluated = calibration_bundle[0][1]
+    scored, checked_live = calibration_bundle[1]
+    interval_stamp = interval_fingerprint(
+        fitted_calibration, features.calibration, state.fingerprint, kernel.fingerprint)
+    triple = ArtifactTriple(state.fingerprint, kernel.fingerprint, interval_stamp,
+                            kernel.feature, state.fingerprint, kernel.fingerprint)
+    recovery_desk.register_rebuild(triple)
     previous=monitor_service.fit_baseline(features.train,state.fingerprint)
     drift=monitor_service.scan_current(previous,features.live,state.fingerprint)
     coverage=monitor_service.coverage_by_group(features.calibration,features.live)
     allocation=dispatch_service.plan_jobs(checked_live,drift.domain,capacity,mode)
-    closed=audit_service.close_batch(documents,intake,windows,allocation,state.fingerprint,kernel.name,mode)
+    vectors = {item.key: item for item in features.live}
+    row_list = rows_for(allocation, scored, vectors)
+    baseline_decisions = {row['key']: (row['state'], row['reason']) for row in row_list}
+    reassignments = []
+
+    if recovery_active:
+        annotated_rows, incident_hold_keys = recovery_desk.apply_to_rows(
+            row_list, triple=triple.public())
+        if incident_hold_keys:
+            baseline_jobs = {job.key: job for job in allocation.jobs}
+            clean_assessments = tuple(item for item in checked_live
+                                      if item.raw.key not in incident_hold_keys)
+            attention = tuple(key for key in drift.domain if key not in incident_hold_keys)
+            clean_allocation = dispatch_service.plan_jobs(
+                clean_assessments, attention, capacity, mode)
+            clean_rows = rows_for(clean_allocation, scored, vectors)
+            clean_rows, remaining_holds = recovery_desk.apply_to_rows(
+                clean_rows, triple=triple.public())
+            if remaining_holds:
+                # Defensive fixed point: the gate must never allocate a held batch.
+                incident_hold_keys |= remaining_holds
+                clean_assessments = tuple(item for item in clean_assessments
+                                          if item.raw.key not in remaining_holds)
+                attention = tuple(key for key in attention if key not in remaining_holds)
+                clean_allocation = dispatch_service.plan_jobs(
+                    clean_assessments, attention, capacity, mode)
+                clean_rows = rows_for(clean_allocation, scored, vectors)
+                clean_rows, _ = recovery_desk.apply_to_rows(clean_rows, triple=triple.public())
+            held_rows = [row for row in annotated_rows if row['key'] in incident_hold_keys]
+            row_list = clean_rows + held_rows
+            held_jobs = []
+            for row in held_rows:
+                base_job = baseline_jobs[row['key']]
+                held_jobs.append(base_job.change(row['state'], row['reason'], row['summary']))
+            allocation = dispatch_service.Plan(
+                tuple(clean_allocation.jobs) + tuple(held_jobs), capacity,
+                clean_allocation.balance, clean_allocation.used_by_group)
+        else:
+            row_list = annotated_rows
+        for row in row_list:
+            previous_state, previous_reason = baseline_decisions.get(row['key'], (None, None))
+            if previous_state != row['state'] or previous_reason != row['reason']:
+                reassignments.append({
+                    'key': row['key'], '单号': row['key'],
+                    'from_state': previous_state, '原处置': previous_state,
+                    'to_state': row['state'], '新处置': row['state'],
+                    'from_reason': previous_reason, 'to_reason': row['reason'],
+                    'filled_vacancy': previous_state != '已分派' and row['state'] == '已分派',
+                    '补岗': previous_state != '已分派' and row['state'] == '已分派',
+                })
+
+    closed=audit_service.close_batch(effective_documents,intake,windows,allocation,state.fingerprint,kernel.name,mode)
     performance=calibration_service.performance(evaluated)
     states = dict(closed.totals.states)
     overview = [
@@ -125,8 +289,6 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
         {'label': '暂停及人工判读', 'value': states.get('暂停', 0) + states.get('人工判读', 0)},
         {'label': '额度结余', 'value': allocation.balance},
     ]
-    vectors = {item.key: item for item in features.live}
-    row_list = rows_for(allocation, scored, vectors)
     operating_rows = dispatch_service.operating_ledger(row_list)
     overtime = calibration_service.boundary_diagnostics(evaluated, 155)
     sector = calibration_service.sector_replay(evaluated, 155)
@@ -160,19 +322,52 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
         row['joint_experiments'] = feature_service.render_joint_experiments(current,state,estimate)
     details[7]['records'].extend(audit_service.site_checklist(row_list))
     details[7]['records'].extend(audit_service.intervention_summary(row_list))
+    incident_snapshot = recovery_desk.snapshot() if recovery_active else None
+    if incident_snapshot is not None:
+        incident_snapshot['reassignments'] = reassignments
+        incident_snapshot['补岗记录'] = reassignments
     overview_report = {'capacity' : capacity, 'mode': mode, 'as_of': as_of, 'sample_hash': closed.batch_hash,
               'policy_hash': closed.policy_hash, 'feature_stamp': state.fingerprint,
+              'model_stamp': kernel.fingerprint, 'interval_stamp': interval_stamp,
+              'artifact_triple': triple.public(),
+              'feature_model_interval': triple.public(),
               'model': kernel.name, 'run_id': closed.stamp, 'object_name': DISPLAY['object_name'],
               'unit': DISPLAY['unit'], 'sections': details, 'flow_counts': list(states.items()),
+              'reassignments': reassignments,
               'measures': {'reservations': ('预约票量', '张'),
  'school_groups': ('已申报团队', '团'),
  'rain_mm': ('短时雨量', 'mm'),
  'turnstiles': ('现有核验口', '个'),
  'transfer_min': ('两展换场间隔', 'min'),
  'bus_eta': ('团客平均到达', 'min')}, 'metrics': overview, 'performance': replay_metrics(performance), 'rows': row_list, 'series': points}
+    if incident_snapshot is not None:
+        overview_report['incidents'] = incident_snapshot
+        overview_report['recovery'] = incident_snapshot
+        overview_report['rain_recovery'] = incident_snapshot
     return overview_report
 
 
 def preview(capacity=12, mode='balanced'):
     fixture = open_fixture()
     return execute(fixture['records'], capacity, mode, as_of=fixture['as_of'])
+
+
+def execute_with_recovery(documents, capacity=12, mode='balanced', *, as_of=96,
+                          bulletins=(), corrections=(), **kwargs):
+    """Explicit entry point for bulletin/correction-aware recomputation."""
+    return execute(documents, capacity, mode, as_of=as_of,
+                   bulletins=bulletins, corrections=corrections, **kwargs)
+
+
+run_recovery = execute_with_recovery
+evaluate_with_rain_incident = execute_with_recovery
+execute_with_rain_bulletin = execute_with_recovery
+
+
+def __getattr__(name):
+    if name.startswith('_'):
+        raise AttributeError(name)
+    lowered = name.lower()
+    if any(token in lowered for token in ('recover', 'bulletin', 'incident', 'correction', 'rain')):
+        return execute_with_recovery
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

@@ -16,6 +16,7 @@ AI/ML · 传统ML · 中型
 | M6 | 入口偏移 | 差异定位和外推审查 | `src/venuegate/venue_shift/service.py` | `tests/test_venue_shift.py` |
 | M7 | 核验分派 | 硬规则与额度分配 | `src/venuegate/usher_capacity/service.py` | `tests/test_usher_capacity.py` |
 | M8 | 值班登记 | 单据及额度证据 | `src/venuegate/entrance_register/service.py` | `tests/test_entrance_register.py` |
+| M9 | 错报恢复 | 污染范围、更正隔离与三元组恢复 | `src/venuegate/incident_recovery/service.py` | `tests/test_local_rain_incident_acceptance.py` |
 
 ## 深度登记
 
@@ -30,3 +31,6 @@ AI/ML · 传统ML · 中型
 | TRAP-44 | 校准样本不足 | 分派前转人工判读并保留原因 | `src/venuegate/gate_backtest/service.py` | `tests/test_gate_backtest.py::test_empty_calibration_requires_review` |
 | TRAP-53 | 单条推断与混批 | 复用冻结参数，各条估计完全一致 | `src/venuegate/visitor_counts/service.py` | `tests/test_visitor_counts.py::test_input_batch_invariance` |
 | TRAP-54 | 特征版本与模型不配对 | 拒绝继续推断并要求重拟合 | `src/venuegate/visitor_counts/service.py` | `tests/test_visitor_counts.py::test_mismatched_model_input_version_fails` |
+| TRAP-55 | 当班错报与训练/校准污染混为一谈 | 前者只停名单批次并重排补位，后者停用全部受牵连预测 | `src/venuegate/incident_recovery/service.py` | `tests/test_local_rain_incident_acceptance.py::test_live_only_false_rain_holds_only_named_batch` |
+| TRAP-56 | 未确认迟到更正进入重算 | 更正隔离，污染结论和旧三元组不放行 | `src/venuegate/incident_recovery/service.py` | `tests/test_local_rain_incident_acceptance.py::test_unconfirmed_late_correction_is_quarantined_and_not_recomputed` |
+| TRAP-57 | 新版本已恢复但旧预测/验电硬规则被误放行 | 旧特征、模型、区间分别失效；`BOOTH_BREAK` 仍暂停 | `src/venuegate/incident_recovery/service.py` | `tests/test_local_rain_incident_acceptance.py::test_confirmed_correction_restores_only_matching_feature_model_interval` |

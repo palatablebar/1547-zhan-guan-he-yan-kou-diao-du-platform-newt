@@ -10,6 +10,7 @@ const visibleOrder = ['key','zone','estimate','state','cost'];
 let ledger;
 let focus = 6;
 let currentItem;
+let incidentPayload = null;
 
 function valueOf(item) {
     if (item === null || item === undefined || item === '') return '—';
@@ -108,6 +109,24 @@ function showDetail() {
         const details = node('dl',undefined,'record-fields');
         Object.entries(order).forEach(([key,title]) => details.append(node('dt',title),node('dd',currentItem[key])));
         card.append(details);
+        if (currentItem.incident?.reasons?.length) {
+            const incident = node('section',undefined,'incident-detail');
+            incident.append(node('h3','错报与恢复原因','inner-heading'));
+            const list = node('ul',undefined,'reason-list');
+            for (const reason of currentItem.incident.reasons) {
+                const item = node('li');
+                item.append(node('code',reason.code || reason['原因码']));
+                item.append(document.createTextNode(` ${reason.message || reason['原因'] || reason['说明'] || ''}`));
+                list.append(item);
+            }
+            incident.append(list);
+            if (currentItem.incident.triple || currentItem.incident.versions) {
+                const versions = currentItem.incident.triple || currentItem.incident.versions;
+                const versionText = `特征 ${versions.feature_stamp || '—'} · 模型 ${versions.model_stamp || '—'} · 区间 ${versions.interval_stamp || '—'}`;
+                incident.append(node('p',versionText,'version-line'));
+            }
+            card.append(incident);
+        }
         const plan = ledger.sections.find(section => section.operating_rows);
         const fieldNotes = plan?.operating_rows.filter(item => item['关联单据'] === currentItem.key);
         if (fieldNotes?.length) {
@@ -173,6 +192,8 @@ function redraw(data) {
     showQueue();
     showDetail();
     byId('save').disabled = false;
+    const incidentButton = byId('incident-apply');
+    if (incidentButton) incidentButton.disabled = false;
 }
 
 async function requestResult(path, options) {
@@ -209,7 +230,7 @@ byId('scenario').addEventListener('submit',async (event) => {
     appendStatus('正在复算');
     try {
         const data = {capacity:byId('capacity').valueAsNumber,strategy:byId('mode').value};
-        const result = await requestResult('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...currentBatch,...data})});
+        const result = await requestResult('/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...currentBatch,...data,...(incidentPayload || {})})});
         redraw(result);
         appendStatus('处置方案已更新');
     } catch (error) {
@@ -217,6 +238,40 @@ byId('scenario').addEventListener('submit',async (event) => {
     } finally {
         submit.disabled = false;
     }
+});
+byId('incident-form').addEventListener('submit',(event) => {
+    event.preventDefault();
+    const keys = byId('bulletin-keys').value.split(/[,，\s]+/).map(value => value.trim()).filter(Boolean);
+    if (!keys.length) {
+        appendStatus('请先填写错报单号',true);
+        return;
+    }
+    const bulletin = {keys, scope:byId('bulletin-scope').value};
+    const rainRaw = byId('correction-rain').value;
+    const corrections = [];
+    if (rainRaw !== '') {
+        const rain_mm = Number(rainRaw);
+        if (!Number.isFinite(rain_mm) || rain_mm < 0 || rain_mm > 38) {
+            appendStatus('更正雨量应在 0–38 mm',true);
+            return;
+        }
+        const confirmed = byId('correction-confirmed').checked;
+        keys.forEach((key,index) => corrections.push({
+            id:`UI-CORRECTION-${Date.now()}-${index+1}`, key, rain_mm, confirmed,
+            verifier: confirmed ? 'workbench-supervisor' : null,
+        }));
+    }
+    incidentPayload = {bulletins:[bulletin], ...(corrections.length ? {corrections} : {})};
+    byId('incident-box').open = true;
+    byId('scenario').requestSubmit();
+});
+byId('incident-clear').addEventListener('click',() => {
+    incidentPayload = null;
+    byId('bulletin-keys').value = '';
+    byId('correction-rain').value = '';
+    byId('correction-confirmed').checked = false;
+    byId('bulletin-scope').value = 'auto';
+    byId('scenario').requestSubmit();
 });
 byId('save').addEventListener('click',() => {
     if (!ledger) return;
@@ -262,6 +317,10 @@ byId('restore').addEventListener('click',async () => {
     try {
         const refreshed = await requestResult('/overview');
         currentBatch = null;
+        incidentPayload = null;
+        byId('bulletin-keys').value = '';
+        byId('correction-rain').value = '';
+        byId('correction-confirmed').checked = false;
         byId('source-label').textContent = '随附样例';
         reset.hidden = true;
         redraw(refreshed);

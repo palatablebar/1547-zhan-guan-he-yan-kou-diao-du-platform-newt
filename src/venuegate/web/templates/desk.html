@@ -43,6 +43,27 @@
         <select id="mode"><option value="balanced">分区均衡</option><option value="focus">集中复核</option></select>
         <button type="submit" id="apply" disabled>复算安排</button>
       </form>
+      <details class="incident-box" id="incident-box">
+        <summary>雨量错报通报 / 迟到更正</summary>
+        <form id="incident-form" class="incident-form">
+          <label for="bulletin-keys">错报单号（逗号分隔）</label>
+          <input id="bulletin-keys" type="text" placeholder="VG-1253, VG-1254">
+          <label for="bulletin-scope">污染范围</label>
+          <select id="bulletin-scope">
+            <option value="auto">按分窗自动判断</option>
+            <option value="live">仅当班特征</option>
+            <option value="train">训练窗</option>
+            <option value="calibration">校准窗</option>
+            <option value="history">训练与校准</option>
+          </select>
+          <label for="correction-rain">核实后的雨量（可选）</label>
+          <input id="correction-rain" type="number" min="0" max="38" step="0.1" placeholder="例如 12">
+          <label class="check-line"><input id="correction-confirmed" type="checkbox"> 更正已经核实确认</label>
+          <button type="submit" id="incident-apply" disabled>登记并复算</button>
+          <button type="button" class="ghost" id="incident-clear">清除错报条件</button>
+          <p class="hint">未确认更正会隔离，不进入重算；停派、停用和恢复原因可在单号详情查看。</p>
+        </form>
+      </details>
       <dl class="kpis" id="kpis" aria-label="本班摘要"></dl>
       <div class="desk-grid">
 <section class="panel presentation" aria-labelledby="visual-title">
@@ -54,7 +75,7 @@
   <div class="filters">
     <label for="filter">查单</label><input type="search" id="filter" placeholder="单号、作业区、原因">
     <label for="status-filter" class="sr-only">处置状态</label>
-    <select id="status-filter"><option value="">全部处置</option><option>已分派</option><option>候补</option><option>暂停</option><option>人工判读</option><option>观察</option></select>
+    <select id="status-filter"><option value="">全部处置</option><option>已分派</option><option>候补</option><option>停派</option><option>停用</option><option>暂停</option><option>人工判读</option><option>观察</option></select>
   </div>
   <div id="work-rows" class="table-scroll"></div>
 </section>

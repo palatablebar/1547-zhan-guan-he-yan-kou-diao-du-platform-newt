@@ -60,6 +60,22 @@
 
 第一条为暂停规则。其余命中与模型阈值 `155` 共同决定是否列入候选。单据所需工位数按 `1 + int(reservations > 245)` 计算。均衡策略对分区限额，集中复核策略允许把额度集中投入高风险区。未分派原因在导出的处置记录中保留。签发前核对每张当班单和工位余额。
 
+### 雨量错报、更正与恢复
+
+错报通报先按污染范围分流，不能只凭“雨已经改了”恢复派岗：
+
+| 污染位置 | 当班处置 | 恢复条件 | 主要原因码 |
+|---|---|---|---|
+| 仅当班特征 | 通报名单中的批次置为 `停派`，不占用工位；其余批次照常重排并补位 | 核实更正、重算且该批特征/模型/区间版本一致 | `FALSE_RAIN_BATCH` |
+| 训练窗 | 所有由旧特征/模型产出的预测置为 `停用` | 更正经确认并更新特征；新特征、绑定该特征的模型、绑定二者的区间三者匹配 | `TRAINING_CONTAMINATED`、`STALE_FEATURE`、`STALE_MODEL`、`STALE_INTERVAL` |
+| 校准窗 | 使用旧区间的预测全部置为 `停用` | 确认更正并重算区间；特征和模型可不变，但区间版本必须更新且互相对应 | `CALIBRATION_CONTAMINATED`、`STALE_INTERVAL` |
+
+迟到更正只有在 `confirmed/verified` 为真、带有核实人或显式调用 `confirm_correction()` 后才进入重算。未确认更正状态为 `QUARANTINED`/`隔离`，保留在 `quarantined_corrections` 与审计事件中，`effective_records()` 不采用其值。
+
+每次重算登记三元组 `feature_stamp`、`model_stamp`、`interval_stamp`。模型凭证内含其训练时锁定的特征版本，区间指纹绑定校准参数、校准样本以及特征/模型版本；任一不一致都不能恢复。恢复只表示污染闸门放行，若单据仍满足 `turnstiles <= 3 and reservations >= 245`，处置仍为 `暂停/BOOTH_BREAK`，备用核验口未验电前不得签发。
+
+`POST /api/venuegate/run` 可附带 `bulletins` 与 `corrections`；响应的 `rows[*].incident`、`incidents.decisions` 和 `incidents.events` 提供停派、停用、隔离与恢复原因。`GET /api/venuegate/incidents?run_id=...` 可查询最近凭证。
+
 ### 换场尾队安排
 
 以 5 分钟为一段模拟进馆。团队占用引导位，雨天采用较低通行速率并须确认内侧排线。每次换场到达数与通过及尾队人数相加一致。 在派发环节展开现场安排，或从关联单据回查实际读数。
